@@ -28,6 +28,8 @@ DEFAULT_PARAMETER_INTERVAL: Final = 1
 # WebSocket is reconnected and the session retried once.
 REALTIME_MESSAGE_TYPES: Final = frozenset({"CurrSlow", "Current"})
 REALTIME_TIMEOUT: Final = timedelta(seconds=10)
+# Realtime sessions run within the status update; tolerate scheduler jitter.
+REALTIME_INTERVAL_TOLERANCE: Final = timedelta(seconds=30)
 # The WebSocket stays open between sessions; its access token is valid for
 # one hour, so renew the connection before that.
 REALTIME_RECONNECT_AFTER: Final = timedelta(minutes=55)

@@ -110,9 +110,7 @@ SENSORS: tuple[GruenbeckCloudEntityDescription, ...] = (
         device_class=SensorDeviceClass.WATER,
         state_class=SensorStateClass.TOTAL_INCREASING,
         value_fn=lambda device: device.realtime.soft_water_quantity,
-        extra_attr_fn=lambda device: {
-            "daily_usage": _recent_daily_usage(device.water)
-        },
+        extra_attr_fn=lambda device: {"daily_usage": _recent_daily_usage(device.water)},
     ),
     # Regeneration counter
     GruenbeckCloudEntityDescription(
@@ -162,9 +160,7 @@ SENSORS: tuple[GruenbeckCloudEntityDescription, ...] = (
         # TOTAL_INCREASING and WEIGHT is not possible
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda device: device.realtime.salt_consumption,
-        extra_attr_fn=lambda device: {
-            "daily_usage": _recent_daily_usage(device.salt)
-        },
+        extra_attr_fn=lambda device: {"daily_usage": _recent_daily_usage(device.salt)},
     ),
     # Regeneration step
     GruenbeckCloudEntityDescription(

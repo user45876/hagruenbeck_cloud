@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import datetime, timedelta
 import json
 import logging
@@ -215,10 +216,8 @@ class GruenbeckCloudCoordinator(DataUpdateCoordinator[Device]):
         self._ws_listen_task = None
         if task and not task.done():
             task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await task
-            except asyncio.CancelledError:
-                pass
         await self._reset_ws_session()
 
     async def _reset_ws_session(self) -> None:
@@ -257,7 +256,7 @@ class GruenbeckCloudCoordinator(DataUpdateCoordinator[Device]):
             for argument in data.get("arguments") or []:
                 if isinstance(argument, dict) and argument.get("type"):
                     self._session_types.add(argument["type"])
-            if REALTIME_MESSAGE_TYPES <= self._session_types:
+            if self._session_types >= REALTIME_MESSAGE_TYPES:
                 self._realtime_data.set()
         self.async_set_updated_data(device)
 

@@ -17,9 +17,9 @@ CONF_SCAN_INTERVAL: Final = "scan_interval"  # minutes
 CONF_REALTIME_INTERVAL: Final = "realtime_interval"  # minutes, 0 = disabled
 CONF_PARAMETER_INTERVAL: Final = "parameter_interval"  # hours
 
-DEFAULT_SCAN_INTERVAL: Final = 15
-DEFAULT_REALTIME_INTERVAL: Final = 10
-DEFAULT_PARAMETER_INTERVAL: Final = 24
+DEFAULT_SCAN_INTERVAL: Final = 5
+DEFAULT_REALTIME_INTERVAL: Final = 5
+DEFAULT_PARAMETER_INTERVAL: Final = 1
 
 # Realtime ("SD") sessions keep the device controller busy streaming data.
 # Only open them briefly: wait for the first data, linger a few seconds, leave.

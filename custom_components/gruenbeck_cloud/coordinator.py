@@ -18,8 +18,15 @@ from pygruenbeck_cloud.models import Device
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, callback
+from homeassistant.core import (
+    CALLBACK_TYPE,
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    callback,
+)
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -77,6 +84,7 @@ class GruenbeckCloudCoordinator(DataUpdateCoordinator[Device]):
         self._last_realtime: datetime | None = None
         self._last_parameters: datetime | None = None
         self._realtime_task: asyncio.Task[None] | None = None
+        self._realtime_unsub: CALLBACK_TYPE | None = None
         self._realtime_data = asyncio.Event()
         self._realtime_ref: object | None = None
 
@@ -96,16 +104,32 @@ class GruenbeckCloudCoordinator(DataUpdateCoordinator[Device]):
             self._realtime_task.cancel()
         await self._close_realtime()
 
-    def _realtime_due(self, now: datetime) -> bool:
-        """Return True if a realtime session should be started."""
-        if self._realtime_interval <= timedelta(0):
-            return False
+    @callback
+    def _start_realtime_session(self, now: datetime) -> None:
+        """Start a realtime session unless one is still running."""
         if self._realtime_task and not self._realtime_task.done():
-            return False
-        return (
-            self._last_realtime is None
-            or now - self._last_realtime >= self._realtime_interval
+            return
+        self._last_realtime = now
+        self._realtime_task = self.config_entry.async_create_background_task(
+            self.hass, self._realtime_session(), "gruenbeck-cloud-realtime"
         )
+
+    @callback
+    def _setup_realtime_timer(self, now: datetime) -> None:
+        """Run realtime sessions on their own interval.
+
+        The interval is independent of the status polling interval, so a
+        realtime interval shorter than the status interval is honoured.
+        """
+        if self._realtime_interval <= timedelta(0) or self._realtime_unsub:
+            return
+        self._realtime_unsub = async_track_time_interval(
+            self.hass,
+            self._start_realtime_session,
+            self._realtime_interval,
+        )
+        self.config_entry.async_on_unload(self._realtime_unsub)
+        self._start_realtime_session(now)
 
     def _parameters_due(self, now: datetime) -> bool:
         """Return True if parameters should be fetched."""
@@ -275,10 +299,6 @@ class GruenbeckCloudCoordinator(DataUpdateCoordinator[Device]):
 
         # Realtime values are optional: a failing realtime session must not
         # make the whole device unavailable.
-        if self._realtime_due(now):
-            self._last_realtime = now
-            self._realtime_task = self.config_entry.async_create_background_task(
-                self.hass, self._realtime_session(), "gruenbeck-cloud-realtime"
-            )
+        self._setup_realtime_timer(now)
 
         return device

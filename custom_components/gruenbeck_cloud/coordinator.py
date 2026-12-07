@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta
+import json
 import logging
 from typing import Any
 
+from aiohttp import WSMsgType
 from pygruenbeck_cloud import PyGruenbeckCloud
 from pygruenbeck_cloud.exceptions import (
     PyGruenbeckCloudConnectionClosedError,
@@ -39,8 +41,9 @@ from .const import (
     DEFAULT_REALTIME_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
-    REALTIME_MAX_DURATION,
-    REALTIME_MIN_MESSAGES,
+    REALTIME_MESSAGE_TYPES,
+    REALTIME_RECONNECT_AFTER,
+    REALTIME_TIMEOUT,
     SERVICE_PARAM_PARAMETER,
     SERVICE_PARAM_VALUE,
 )
@@ -55,6 +58,8 @@ class GruenbeckCloudCoordinator(DataUpdateCoordinator[Device]):
     Parameters are fetched every ``parameter_interval``.
     Realtime values are fetched in short sessions every ``realtime_interval``:
     enter realtime mode, wait for the data messages, leave realtime mode again.
+    The WebSocket to the Grünbeck cloud stays open between sessions and is
+    renewed every REALTIME_RECONNECT_AFTER or when it drops.
     Keeping the device permanently in realtime mode overloads its controller
     (e.g. firmware updates can not be installed).
     """
@@ -86,8 +91,10 @@ class GruenbeckCloudCoordinator(DataUpdateCoordinator[Device]):
         self._realtime_task: asyncio.Task[None] | None = None
         self._realtime_unsub: CALLBACK_TYPE | None = None
         self._realtime_data = asyncio.Event()
-        self._realtime_ref: object | None = None
-        self._realtime_messages = 0
+        self._session_types: set[str] = set()
+        self._session_active = False
+        self._ws_listen_task: asyncio.Task[None] | None = None
+        self._ws_connected_at: datetime | None = None
 
         super().__init__(
             hass,
@@ -100,10 +107,10 @@ class GruenbeckCloudCoordinator(DataUpdateCoordinator[Device]):
         )
 
     async def disconnect(self) -> None:
-        """Stop a running realtime session and disconnect from API."""
+        """Stop a running realtime session and close the WebSocket."""
         if self._realtime_task and not self._realtime_task.done():
             self._realtime_task.cancel()
-        await self._close_realtime()
+        await self._close_ws()
 
     @callback
     def _start_realtime_session(self, now: datetime) -> None:
@@ -141,27 +148,40 @@ class GruenbeckCloudCoordinator(DataUpdateCoordinator[Device]):
 
     async def _realtime_session(self) -> None:
         """Fetch realtime values in a short realtime session."""
-        self._realtime_data.clear()
-        self._realtime_messages = 0
-        listen_task: asyncio.Task[None] | None = None
+        self._session_active = True
+        entered = False
         try:
-            before = self.api.device.realtime if self.api.device else None
-            # connect() opens the WebSocket and sends enter + refresh
-            await self.api.connect()
-            if self.api.device and self.api.device.realtime is not before:
-                # refresh answered with realtime values via HTTP
-                self.async_set_updated_data(self.api.device)
-            self._realtime_ref = self.api.device.realtime if self.api.device else None
-            listen_task = asyncio.create_task(
-                self.api.listen(callback=self._handle_realtime_data)
-            )
-            try:
-                await asyncio.wait_for(
-                    self._realtime_data.wait(),
-                    REALTIME_MAX_DURATION.total_seconds(),
-                )
-            except TimeoutError:
-                self.logger.debug("No realtime data received")
+            for attempt in range(2):
+                self._realtime_data.clear()
+                self._session_types = set()
+                if self._ws_needs_reconnect():
+                    await self._close_ws()
+                if self.api.connected:
+                    entered = True
+                    await self.api.enter_sd()
+                    await self.api.refresh_sd()
+                else:
+                    # connect() opens the WebSocket and sends enter + refresh
+                    entered = True
+                    await self.api.connect()
+                    self._ws_connected_at = dt_util.utcnow()
+                    self._ws_listen_task = (
+                        self.config_entry.async_create_background_task(
+                            self.hass, self._ws_listen(), "gruenbeck-cloud-ws"
+                        )
+                    )
+                try:
+                    await asyncio.wait_for(
+                        self._realtime_data.wait(), REALTIME_TIMEOUT.total_seconds()
+                    )
+                    return
+                except TimeoutError:
+                    # The connection may be stale: reconnect once and retry
+                    self.logger.debug(
+                        "No realtime data received (attempt %s)", attempt + 1
+                    )
+                    await self._close_ws()
+            self.logger.warning("No realtime data received from Grünbeck cloud")
         except (
             PyGruenbeckCloudError,
             PyGruenbeckCloudConnectionError,
@@ -169,25 +189,65 @@ class GruenbeckCloudCoordinator(DataUpdateCoordinator[Device]):
             PyGruenbeckCloudResponseStatusError,
         ) as err:
             self.logger.warning("Realtime session failed: %s", err)
+            await self._close_ws()
         finally:
-            if listen_task:
-                listen_task.cancel()
+            self._session_active = False
+            if entered and self.api.device:
                 try:
-                    await listen_task
-                except (asyncio.CancelledError, PyGruenbeckCloudError) as err:
-                    self.logger.debug("Realtime listener stopped: %s", err)
-            await self._close_realtime()
+                    await self.api.leave_sd()
+                except PyGruenbeckCloudError as err:
+                    self.logger.debug("Unable to leave realtime mode: %s", err)
 
-    async def _close_realtime(self) -> None:
-        """Leave realtime mode and close the WebSocket session."""
-        if self.api.device:
+    def _ws_needs_reconnect(self) -> bool:
+        """Return True if the open WebSocket should be renewed."""
+        return (
+            self.api.connected
+            and self._ws_connected_at is not None
+            and dt_util.utcnow() - self._ws_connected_at >= REALTIME_RECONNECT_AFTER
+        )
+
+    async def _ws_listen(self) -> None:
+        """Listen on the WebSocket until it is closed."""
+        # pylint: disable-next=protected-access
+        ws = self.api._ws_client  # noqa: SLF001
+        try:
+            while ws is not None and not ws.closed:
+                msg = await ws.receive()
+                if msg.type == WSMsgType.TEXT:
+                    # SignalR terminates every message with 0x1E
+                    for part in msg.data.split("\x1e"):
+                        if part.strip():
+                            self._handle_ws_message(part)
+                elif msg.type in (
+                    WSMsgType.CLOSE,
+                    WSMsgType.CLOSED,
+                    WSMsgType.CLOSING,
+                    WSMsgType.ERROR,
+                ):
+                    self.logger.debug("WebSocket closed: %s", msg.type)
+                    break
+        finally:
+            await self._reset_ws_session()
+
+    async def _close_ws(self) -> None:
+        """Close the WebSocket and stop listening."""
+        task = self._ws_listen_task
+        self._ws_listen_task = None
+        if task and not task.done():
+            task.cancel()
             try:
-                await self.api.leave_sd()
-            except PyGruenbeckCloudError as err:
-                self.logger.debug("Unable to leave realtime mode: %s", err)
+                await task
+            except asyncio.CancelledError:
+                pass
+        await self._reset_ws_session()
 
-        # pygruenbeck_cloud reuses a closed ClientSession on reconnect,
-        # so drop it to get a fresh one for the next realtime session.
+    async def _reset_ws_session(self) -> None:
+        """Drop the WebSocket session.
+
+        pygruenbeck_cloud reuses a closed ClientSession on reconnect,
+        so drop it to get a fresh one for the next connection.
+        """
+        self._ws_connected_at = None
         # pylint: disable=protected-access
         session = self.api._ws_session  # noqa: SLF001
         self.api._ws_session = None  # noqa: SLF001
@@ -197,17 +257,29 @@ class GruenbeckCloudCoordinator(DataUpdateCoordinator[Device]):
             await session.close()
 
     @callback
-    def _handle_realtime_data(self, data: Device) -> None:
-        """Handle realtime data from WebSocket."""
-        # The callback also fires for pings; only data messages replace
-        # the realtime object.
-        if data.realtime is self._realtime_ref:
+    def _handle_ws_message(self, raw: str) -> None:
+        """Handle a SignalR message from the WebSocket."""
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            self.logger.debug("Skipping invalid WebSocket message: %s", raw)
             return
-        self._realtime_ref = data.realtime
-        self._realtime_messages += 1
-        if self._realtime_messages >= REALTIME_MIN_MESSAGES:
-            self._realtime_data.set()
-        self.async_set_updated_data(data)
+        # type 1 = invocation with data; pings (type 6) and the handshake
+        # ({}) carry no values
+        if not isinstance(data, dict) or data.get("type") != 1 or not self.api.device:
+            return
+        try:
+            device = self.api.device.update_from_ws_response(data=data)
+        except PyGruenbeckCloudError as err:
+            self.logger.debug("Skipping WebSocket message: %s", err)
+            return
+        if self._session_active:
+            for argument in data.get("arguments") or []:
+                if isinstance(argument, dict) and argument.get("type"):
+                    self._session_types.add(argument["type"])
+            if REALTIME_MESSAGE_TYPES <= self._session_types:
+                self._realtime_data.set()
+        self.async_set_updated_data(device)
 
     async def service_get_device_salt_measurements(
         self, call: ServiceCall

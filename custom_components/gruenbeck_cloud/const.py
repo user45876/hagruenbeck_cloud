@@ -12,8 +12,19 @@ MANUFACTURER: Final = "Grünbeck Wasseraufbereitung GmbH"
 # Configuration parameter
 CONF_DEVICE_ID: Final = "device_id"
 
-# Polling update interval
-UPDATE_INTERVAL: Final = timedelta(seconds=360)
+# Options
+CONF_SCAN_INTERVAL: Final = "scan_interval"  # minutes
+CONF_REALTIME_INTERVAL: Final = "realtime_interval"  # minutes, 0 = disabled
+CONF_PARAMETER_INTERVAL: Final = "parameter_interval"  # hours
+
+DEFAULT_SCAN_INTERVAL: Final = 15
+DEFAULT_REALTIME_INTERVAL: Final = 10
+DEFAULT_PARAMETER_INTERVAL: Final = 24
+
+# Realtime ("SD") sessions keep the device controller busy streaming data.
+# Only open them briefly: wait for the first data, linger a few seconds, leave.
+REALTIME_MAX_DURATION: Final = timedelta(seconds=60)
+REALTIME_LINGER: Final = timedelta(seconds=5)
 
 # Custom Unit of Measurement
 UNIT_OF_DH: Final = "°dH"

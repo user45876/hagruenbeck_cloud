@@ -39,8 +39,8 @@ from .const import (
     DEFAULT_REALTIME_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
-    REALTIME_LINGER,
     REALTIME_MAX_DURATION,
+    REALTIME_MIN_MESSAGES,
     SERVICE_PARAM_PARAMETER,
     SERVICE_PARAM_VALUE,
 )
@@ -54,7 +54,7 @@ class GruenbeckCloudCoordinator(DataUpdateCoordinator[Device]):
     Device infos (status, errors) are polled every ``scan_interval``.
     Parameters are fetched every ``parameter_interval``.
     Realtime values are fetched in short sessions every ``realtime_interval``:
-    enter realtime mode, wait for the first data, leave realtime mode again.
+    enter realtime mode, wait for the data messages, leave realtime mode again.
     Keeping the device permanently in realtime mode overloads its controller
     (e.g. firmware updates can not be installed).
     """
@@ -87,6 +87,7 @@ class GruenbeckCloudCoordinator(DataUpdateCoordinator[Device]):
         self._realtime_unsub: CALLBACK_TYPE | None = None
         self._realtime_data = asyncio.Event()
         self._realtime_ref: object | None = None
+        self._realtime_messages = 0
 
         super().__init__(
             hass,
@@ -141,6 +142,7 @@ class GruenbeckCloudCoordinator(DataUpdateCoordinator[Device]):
     async def _realtime_session(self) -> None:
         """Fetch realtime values in a short realtime session."""
         self._realtime_data.clear()
+        self._realtime_messages = 0
         listen_task: asyncio.Task[None] | None = None
         try:
             before = self.api.device.realtime if self.api.device else None
@@ -158,7 +160,6 @@ class GruenbeckCloudCoordinator(DataUpdateCoordinator[Device]):
                     self._realtime_data.wait(),
                     REALTIME_MAX_DURATION.total_seconds(),
                 )
-                await asyncio.sleep(REALTIME_LINGER.total_seconds())
             except TimeoutError:
                 self.logger.debug("No realtime data received")
         except (
@@ -203,7 +204,9 @@ class GruenbeckCloudCoordinator(DataUpdateCoordinator[Device]):
         if data.realtime is self._realtime_ref:
             return
         self._realtime_ref = data.realtime
-        self._realtime_data.set()
+        self._realtime_messages += 1
+        if self._realtime_messages >= REALTIME_MIN_MESSAGES:
+            self._realtime_data.set()
         self.async_set_updated_data(data)
 
     async def service_get_device_salt_measurements(

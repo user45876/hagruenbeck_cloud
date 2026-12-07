@@ -22,9 +22,11 @@ DEFAULT_REALTIME_INTERVAL: Final = 5
 DEFAULT_PARAMETER_INTERVAL: Final = 1
 
 # Realtime ("SD") sessions keep the device controller busy streaming data.
-# Only open them briefly: wait for the first data, linger a few seconds, leave.
+# After enter + refresh the device sends one "CurrSlow" message (counters)
+# and then a "Current" message (flow, residual capacity) every second.
+# Leave as soon as both arrived; give up after REALTIME_MAX_DURATION.
 REALTIME_MAX_DURATION: Final = timedelta(seconds=60)
-REALTIME_LINGER: Final = timedelta(seconds=5)
+REALTIME_MIN_MESSAGES: Final = 2
 
 # Custom Unit of Measurement
 UNIT_OF_DH: Final = "°dH"
